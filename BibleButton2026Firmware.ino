@@ -126,14 +126,18 @@ bool isPlaying = false;
 bool isPaused = false;
 bool hornPlaying = false;
 bool resetCausePrinted = false;
+bool startupSelectionPrintPending = false;
 bool audioTransitionBusy = false;
 bool pendingSinglePress = false;
 bool playbackCompleteHandled = false;
+bool wakeSinglePressFallbackPending = false;
 uint32_t currentTrackDurationMs = 0;
 uint8_t endFadeLastVolume = 255;
 bool endFadeActive = false;
 bool endMuteHoldActive = false;
 unsigned long endMuteHoldUntilMs = 0;
+uint8_t wakeSinglePressFallbackMask = 0;
+unsigned long wakeSinglePressFallbackArmMs = 0;
 
 const uint32_t END_FADE_MS = 400UL;
 const uint32_t END_MUTE_HOLD_MS = 60UL;
@@ -180,6 +184,8 @@ const unsigned long SKIP_STOP_RETRY_MS = 180UL;
 const unsigned long STATE_SAVE_QUIET_WINDOW_MS = 250UL;
 const unsigned long STATE_SAVE_MIN_INTERVAL_MS = 200UL;
 const unsigned long STATE_SAVE_IDLE_BEFORE_WRITE_MS = 3000UL;
+const unsigned long STATE_FILE_COMPACT_THRESHOLD_BYTES = 256UL;
+const unsigned long WAKE_SINGLE_PRESS_FALLBACK_DELAY_MS = 80UL;
 
 unsigned long playStartTime = 0;
 unsigned long playDuration = 0;
@@ -204,6 +210,8 @@ void ampOn();
 void ampOff();
 void wakeUp();
 void applyCurrentSelectionPaths();
+void logActiveSelection(const char* prefix);
+void logPersistedActiveSelection(const char* prefix);
 void myPlaySelect(String path);
 const char* basenameOnly(const char* path);
 bool hasWavExtension(const char* name);
@@ -244,6 +252,9 @@ bool tryEnterAudioTransition();
 void leaveAudioTransition();
 void queuePendingSinglePress();
 void servicePendingSinglePress();
+void armWakeSinglePressFallback(uint8_t interruptMask);
+void clearWakeSinglePressFallback(uint8_t interruptMask);
+void serviceWakeSinglePressFallback();
 void runSinglePressAction();
 bool ensureBackendStoppedForTransition();
 void logPressInterval(const char* pressName);
@@ -641,6 +652,12 @@ void setup() {
   ensureStateDir();
   loadActiveSelection();
   applyCurrentSelectionPaths();
+  startupSelectionPrintPending = true;
+  if (Serial) {
+    logActiveSelection("ACTIVE SELECTION AFTER POWER UP");
+    logPersistedActiveSelection("PERSISTED ACTIVE SELECTION AFTER POWER UP");
+    startupSelectionPrintPending = false;
+  }
   
   if (!ensurePlayableSelection()) {
     #ifdef DEBUG
@@ -773,6 +790,12 @@ void loop() {
     wakePrintPending = false;
   }
 
+  if (startupSelectionPrintPending && Serial) {
+    logActiveSelection("ACTIVE SELECTION AFTER POWER UP");
+    logPersistedActiveSelection("PERSISTED ACTIVE SELECTION AFTER POWER UP");
+    startupSelectionPrintPending = false;
+  }
+
   if(num_sets < 0){
     #ifdef DEBUG
     Serial.println("COUNTING SETS");
@@ -793,6 +816,7 @@ void loop() {
   volumeButton.Update();
   consumeButtonInterruptMaskIntoMain();
   servicePendingSinglePress();
+  serviceWakeSinglePressFallback();
 
   if (isAnyButtonPhysicallyPressedNow()) {
     lastUserInputActivityMs = millis();
@@ -884,6 +908,8 @@ void loop() {
   }
 
   if (Serial) {
+    logActiveSelection("ACTIVE SELECTION BEFORE SLEEP");
+    logPersistedActiveSelection("PERSISTED ACTIVE SELECTION BEFORE SLEEP");
     Serial.println("SLEEP");
     Serial.flush();
   }
@@ -1221,6 +1247,79 @@ void consumeButtonInterruptMaskIntoMain(){
 
   buttonInterruptMaskMain |= isrMask;
   lastUserInputActivityMs = millis();
+
+  // Capture explicit wake source as fallback in case the press is released
+  // before the debounced button state machine can process it.
+  uint8_t explicitMask = isrMask & (BUTTON_INT_MASK_PLAY | BUTTON_INT_MASK_VOLUME | BUTTON_INT_MASK_MODE);
+  if (explicitMask != 0) {
+    armWakeSinglePressFallback(explicitMask);
+  }
+}
+
+void armWakeSinglePressFallback(uint8_t interruptMask){
+  FUNCTION_LATENCY_SCOPE();
+
+  uint8_t explicitMask = interruptMask & (BUTTON_INT_MASK_PLAY | BUTTON_INT_MASK_VOLUME | BUTTON_INT_MASK_MODE);
+  if (explicitMask == 0) {
+    return;
+  }
+
+  wakeSinglePressFallbackMask |= explicitMask;
+  wakeSinglePressFallbackArmMs = millis();
+  wakeSinglePressFallbackPending = true;
+}
+
+void clearWakeSinglePressFallback(uint8_t interruptMask){
+  FUNCTION_LATENCY_SCOPE();
+
+  wakeSinglePressFallbackMask &= ~interruptMask;
+  if (wakeSinglePressFallbackMask == 0) {
+    wakeSinglePressFallbackPending = false;
+  }
+}
+
+void serviceWakeSinglePressFallback(){
+  FUNCTION_LATENCY_SCOPE();
+
+  if (!wakeSinglePressFallbackPending) {
+    return;
+  }
+
+  if (millis() - wakeSinglePressFallbackArmMs < WAKE_SINGLE_PRESS_FALLBACK_DELAY_MS) {
+    return;
+  }
+
+  if (isAnyButtonPhysicallyPressedNow() || isAnyButtonPressActiveNow()) {
+    return;
+  }
+
+  uint8_t mask = wakeSinglePressFallbackMask;
+  wakeSinglePressFallbackMask = 0;
+  wakeSinglePressFallbackPending = false;
+
+  if (mask & BUTTON_INT_MASK_PLAY) {
+    #ifdef DEBUG
+    Serial.println("WAKE FALLBACK: PLAY SINGLE");
+    #endif
+    PressUpCallback();
+    return;
+  }
+
+  if (mask & BUTTON_INT_MASK_VOLUME) {
+    #ifdef DEBUG
+    Serial.println("WAKE FALLBACK: VOLUME SINGLE");
+    #endif
+    VolChangeCallBack();
+    return;
+  }
+
+  if (mask & BUTTON_INT_MASK_MODE) {
+    #ifdef DEBUG
+    Serial.println("WAKE FALLBACK: MODE SINGLE");
+    #endif
+    ModePressUpCallback();
+    return;
+  }
 }
 
 bool consumeButtonInterruptEvent(){
@@ -1343,6 +1442,7 @@ void queueCurrentPositionSave(){
 // One press: play the next file in the active static list.
 void PressUpCallback(){
   FUNCTION_LATENCY_SCOPE();
+  clearWakeSinglePressFallback(BUTTON_INT_MASK_PLAY);
   #ifdef DEBUG
   Serial.println("PLAY BUTTON SINGLE PRESS");
   #endif
@@ -1371,6 +1471,7 @@ void PressUpCallback(){
 void DoublePressUpCallback()
 {
   FUNCTION_LATENCY_SCOPE();
+  clearWakeSinglePressFallback(BUTTON_INT_MASK_PLAY);
   #ifdef DEBUG
   Serial.println("PLAY BUTTON DOUBLE PRESS");
   #endif
@@ -1419,6 +1520,7 @@ void DoublePressUpCallback()
 // Triple press: pause if playing, resume if paused, otherwise replay the last file.
 void TriplePressUpCallback(){
   FUNCTION_LATENCY_SCOPE();
+  clearWakeSinglePressFallback(BUTTON_INT_MASK_PLAY);
   #ifdef DEBUG
   Serial.println("PLAY BUTTON TRIPLE PRESS");
   #endif
@@ -1474,6 +1576,7 @@ void TriplePressUpCallback(){
 // Hold play: replay the most recently selected file without advancing the saved position.
 void PressAndHoldDownCallback(){
   FUNCTION_LATENCY_SCOPE();
+  clearWakeSinglePressFallback(BUTTON_INT_MASK_PLAY);
   #ifdef DEBUG
   Serial.println("PLAY BUTTON HELD");
   #endif
@@ -1518,6 +1621,7 @@ void PressAndHoldDownCallback(){
 // Hold volume: change Bible version. WEB modes 3,4,5,7 use KJV content/state; other WEB modes use WEB content/state.
 void VolHoldCallback(){
   FUNCTION_LATENCY_SCOPE();
+  clearWakeSinglePressFallback(BUTTON_INT_MASK_VOLUME);
   #ifdef DEBUG
   Serial.println("VOLUME BUTTON HELD");
   #endif
@@ -1570,6 +1674,7 @@ void VolHoldCallback(){
 // Press volume: cycle volume 1-7 and play horn feedback at the new volume.
 void VolChangeCallBack(){
   FUNCTION_LATENCY_SCOPE();
+  clearWakeSinglePressFallback(BUTTON_INT_MASK_VOLUME);
   #ifdef DEBUG
   Serial.println("VOLUME BUTTON SINGLE PRESS");
   #endif
@@ -1651,6 +1756,7 @@ void VolChangeCallBack(){
 // Hold mode: change mode, then restore that mode/set's saved static position.
 void ModeHoldCallback(){
   FUNCTION_LATENCY_SCOPE();
+  clearWakeSinglePressFallback(BUTTON_INT_MASK_MODE);
   #ifdef DEBUG
   Serial.println("MODE BUTTON HELD");
   #endif
@@ -1704,6 +1810,7 @@ void ModeHoldCallback(){
 // Press mode: change set inside the current mode, then restore that set's saved static position.
 void ModePressUpCallback(){
   FUNCTION_LATENCY_SCOPE();
+  clearWakeSinglePressFallback(BUTTON_INT_MASK_MODE);
   #ifdef DEBUG
   Serial.println("MODE BUTTON SINGLE PRESS");
   #endif
@@ -1783,6 +1890,40 @@ void applyCurrentSelectionPaths(){
   version_path_name = "/v" + (String)(curr_version + 1);
   mode_path_name = "/m" + (String)(curr_mode + 1);
   set_path_name = "/s" + (String)(curr_set + 1);
+}
+
+void logActiveSelection(const char* prefix){
+  FUNCTION_LATENCY_SCOPE();
+  if (!Serial) {
+    return;
+  }
+
+  Serial.print(prefix);
+  Serial.print(": v=");
+  Serial.print(curr_version);
+  Serial.print(" m=");
+  Serial.print(curr_mode);
+  Serial.print(" s=");
+  Serial.println(curr_set);
+}
+
+void logPersistedActiveSelection(const char* prefix){
+  FUNCTION_LATENCY_SCOPE();
+  if (!Serial) {
+    return;
+  }
+
+  uint16_t persistedVersion = readUIntFile(state_path_prefix + active_version_state_file, UINT16_MAX);
+  uint16_t persistedMode = readUIntFile(state_path_prefix + active_mode_state_file, UINT16_MAX);
+  uint16_t persistedSet = readUIntFile(state_path_prefix + active_set_state_file, UINT16_MAX);
+
+  Serial.print(prefix);
+  Serial.print(": v=");
+  Serial.print(persistedVersion);
+  Serial.print(" m=");
+  Serial.print(persistedMode);
+  Serial.print(" s=");
+  Serial.println(persistedSet);
 }
 
 void myPlaySelect(String path){
@@ -2041,7 +2182,67 @@ uint16_t readUIntFile(const String& path, uint16_t defaultValue)
     return defaultValue;
   }
 
-  String s = f.readStringUntil('\n');
+  uint32_t fileSize = f.size();
+  if (fileSize == 0) {
+    f.close();
+    return defaultValue;
+  }
+
+  // FILE_WRITE may append on some SD stacks. Read the latest value from the
+  // last non-empty line so persisted state matches the most recent save.
+  int32_t pos = (int32_t)fileSize - 1;
+
+  while (pos >= 0) {
+    if (!f.seek((uint32_t)pos)) {
+      f.close();
+      return defaultValue;
+    }
+
+    int ch = f.read();
+    if (ch < 0) {
+      f.close();
+      return defaultValue;
+    }
+
+    if (ch != '\n' && ch != '\r' && ch != ' ' && ch != '\t') {
+      break;
+    }
+
+    pos--;
+  }
+
+  if (pos < 0) {
+    f.close();
+    return defaultValue;
+  }
+
+  String reversedLine;
+  while (pos >= 0) {
+    if (!f.seek((uint32_t)pos)) {
+      f.close();
+      return defaultValue;
+    }
+
+    int ch = f.read();
+    if (ch < 0) {
+      f.close();
+      return defaultValue;
+    }
+
+    if (ch == '\n' || ch == '\r') {
+      break;
+    }
+
+    reversedLine += (char)ch;
+    pos--;
+  }
+
+  String s;
+  s.reserve(reversedLine.length());
+  for (int32_t i = (int32_t)reversedLine.length() - 1; i >= 0; i--) {
+    s += reversedLine[(uint32_t)i];
+  }
+
   f.close();
 
   s.trim();
@@ -2105,17 +2306,6 @@ bool writeUIntFile(const String& path, uint16_t value)
     return false;
   }
 
-  // Rewind to start to overwrite in place. This avoids expensive
-  // delete/recreate cycles that can block for multiple seconds.
-  if (!f.seek(0)) {
-    #ifdef DEBUG
-    Serial.print("ERROR: failed to seek state file: ");
-    Serial.println(writePath);
-    #endif
-    f.close();
-    return false;
-  }
-
   char buf[8];
   int len = snprintf(buf, sizeof(buf), "%u\n", value);
 
@@ -2140,6 +2330,46 @@ bool writeUIntFile(const String& path, uint16_t value)
   Serial.print("successfully wrote: ");
   Serial.println(value);
   #endif
+
+  // Keep steady-state writes low latency (append), then compact only when
+  // the file grows past threshold.
+  File sizeProbe = SD.open(writePath.c_str(), FILE_READ);
+  if (sizeProbe) {
+    uint32_t fileSize = sizeProbe.size();
+    sizeProbe.close();
+
+    if (fileSize > STATE_FILE_COMPACT_THRESHOLD_BYTES) {
+      if (SD.remove(writePath.c_str())) {
+        File compactFile = SD.open(writePath.c_str(), FILE_WRITE);
+        if (compactFile) {
+          size_t compactWritten = compactFile.write((const uint8_t *)buf, len);
+          compactFile.close();
+          if (compactWritten != (size_t)len) {
+            #ifdef DEBUG
+            Serial.print("WARN: compact write incomplete for state file: ");
+            Serial.println(writePath);
+            #endif
+          }
+          #ifdef DEBUG
+          Serial.print("Compacted state file: ");
+          Serial.println(writePath);
+          #endif
+        }
+        else {
+          #ifdef DEBUG
+          Serial.print("WARN: failed to reopen state file for compaction: ");
+          Serial.println(writePath);
+          #endif
+        }
+      }
+      else {
+        #ifdef DEBUG
+        Serial.print("WARN: failed to remove oversized state file for compaction: ");
+        Serial.println(writePath);
+        #endif
+      }
+    }
+  }
 
   return true;
 }
